@@ -1750,14 +1750,21 @@ where
     }
 }
 
-struct ResponseState<VatId>
+struct ResponseMessage<VatId>
 where
     VatId: 'static,
 {
     _connection_state: Rc<ConnectionState<VatId>>,
     message: Box<dyn crate::IncomingMessage>,
-    cap_table: Vec<Option<Box<dyn ClientHook>>>,
     _question_ref: Rc<RefCell<QuestionRef<VatId>>>,
+}
+
+struct ResponseState<VatId>
+where
+    VatId: 'static,
+{
+    message: Rc<ResponseMessage<VatId>>,
+    cap_table: Vec<Option<Box<dyn ClientHook>>>,
 }
 
 enum ResponseVariant<VatId>
@@ -1784,11 +1791,55 @@ impl<VatId> Response<VatId> {
     ) -> Self {
         Self {
             variant: Rc::new(ResponseVariant::Rpc(ResponseState {
-                _connection_state: connection_state,
-                message,
+                message: Rc::new(ResponseMessage {
+                    _connection_state: connection_state,
+                    message,
+                    _question_ref: question_ref,
+                }),
                 cap_table: cap_table_array,
-                _question_ref: question_ref,
             })),
+        }
+    }
+    fn with_cap_table(&self, cap_table: Vec<Option<Box<dyn ClientHook>>>) -> Self {
+        match &*self.variant {
+            ResponseVariant::Rpc(state) => Self {
+                variant: Rc::new(ResponseVariant::Rpc(ResponseState {
+                    message: state.message.clone(),
+                    cap_table,
+                })),
+            },
+            ResponseVariant::LocallyRedirected(_) => self.clone(),
+        }
+    }
+    fn find_cap_index(&self, brand: usize, ptr: usize) -> Option<usize> {
+        match &*self.variant {
+            ResponseVariant::Rpc(state) => state.cap_table.iter().position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|cap| cap.get_brand() == brand && cap.get_ptr() == ptr)
+            }),
+            ResponseVariant::LocallyRedirected(_) => None,
+        }
+    }
+    fn slot_matches(&self, idx: usize, brand: usize, ptr: usize) -> bool {
+        match &*self.variant {
+            ResponseVariant::Rpc(state) => state
+                .cap_table
+                .get(idx)
+                .and_then(|slot| slot.as_ref())
+                .is_some_and(|cap| cap.get_brand() == brand && cap.get_ptr() == ptr),
+            ResponseVariant::LocallyRedirected(_) => false,
+        }
+    }
+    fn clone_cap_table(&self) -> Option<Vec<Option<Box<dyn ClientHook>>>> {
+        match &*self.variant {
+            ResponseVariant::Rpc(state) => Some(
+                state
+                    .cap_table
+                    .iter()
+                    .map(|slot| slot.as_ref().map(|cap| cap.add_ref()))
+                    .collect(),
+            ),
+            ResponseVariant::LocallyRedirected(_) => None,
         }
     }
     fn redirected(results_done: Box<dyn ResultsDoneHook>) -> Self {
@@ -1811,6 +1862,7 @@ impl<VatId> ResponseHook for Response<VatId> {
         match *self.variant {
             ResponseVariant::Rpc(ref state) => {
                 match state
+                    .message
                     .message
                     .get_body()?
                     .get_as::<message::Reader>()?
@@ -2086,15 +2138,14 @@ impl<VatId> RequestHook for Request<VatId> {
                 params_size(call_builder.reborrow()),
             );
 
-            replacement
-                .set(
-                    call_builder
-                        .get_params()
-                        .unwrap()
-                        .get_content()
-                        .into_reader(),
-                )
-                .unwrap();
+            use ::capnp::traits::Imbue;
+            let mut content = call_builder
+                .get_params()
+                .unwrap()
+                .get_content()
+                .into_reader();
+            content.imbue(&cap_table);
+            replacement.set(content).unwrap();
             return replacement.send();
         }
         let (question_ref, promise) =
@@ -2107,22 +2158,17 @@ impl<VatId> RequestHook for Request<VatId> {
                     };
                 }
             };
-        let forked_promise1 = promise.shared();
-        let forked_promise2 = forked_promise1.clone();
 
         // The pipeline must get notified of resolution before the app does to maintain ordering.
-        let pipeline = Pipeline::new(
-            &connection_state,
-            question_ref,
-            Some(Promise::from_future(forked_promise1)),
-        );
+        let pipeline = Pipeline::new(&connection_state, question_ref, Some(promise));
 
         let resolved = pipeline.when_resolved();
-
-        let forked_promise2 = resolved.map(|_| Ok(())).and_then(|()| forked_promise2);
+        let pipeline_keepalive = pipeline.add_ref();
 
         let app_promise = Promise::from_future(
-            forked_promise2
+            resolved
+                .attach(pipeline_keepalive)
+                .and_then(future::ready)
                 .map_ok(|response| ::capnp::capability::Response::new(Box::new(response))),
         );
 
@@ -2157,15 +2203,14 @@ impl<VatId> RequestHook for Request<VatId> {
                 params_size(call_builder.reborrow()),
             );
 
-            replacement
-                .set(
-                    call_builder
-                        .get_params()
-                        .unwrap()
-                        .get_content()
-                        .into_reader(),
-                )
-                .unwrap();
+            use ::capnp::traits::Imbue;
+            let mut content = call_builder
+                .get_params()
+                .unwrap()
+                .get_content()
+                .into_reader();
+            content.imbue(&cap_table);
+            replacement.set(content).unwrap();
             return replacement.hook.send_streaming();
         }
         Self::send_streaming_internal(
@@ -2232,7 +2277,7 @@ where
     VatId: 'static,
 {
     variant: PipelineVariant<VatId>,
-    redirect_later: Option<RefCell<futures::future::Shared<Promise<Response<VatId>, Error>>>>,
+    will_redirect: bool,
     connection_state: Rc<ConnectionState<VatId>>,
 
     #[allow(dead_code)]
@@ -2240,11 +2285,78 @@ where
 
     promise_clients_to_resolve: RefCell<
         crate::sender_queue::SenderQueue<
-            (Weak<RefCell<PromiseClient<VatId>>>, Vec<PipelineOp>),
+            (
+                Weak<RefCell<PromiseClient<VatId>>>,
+                Rc<Cell<bool>>,
+                Vec<PipelineOp>,
+            ),
             (),
         >,
     >,
-    resolution_waiters: crate::sender_queue::SenderQueue<(), ()>,
+    resolution_waiters: crate::sender_queue::SenderQueue<(), Result<Response<VatId>, Error>>,
+}
+
+fn pipeline_ops_eq(left: &[PipelineOp], right: &[PipelineOp]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(lhs, rhs)| match (lhs, rhs) {
+                (PipelineOp::Noop, PipelineOp::Noop) => true,
+                (PipelineOp::GetPointerField(a), PipelineOp::GetPointerField(b)) => a == b,
+                _ => false,
+            })
+}
+
+fn embargo_client<VatId>(
+    connection_state: &Rc<ConnectionState<VatId>>,
+    target_cap: &dyn ClientHook,
+    replacement: Box<dyn ClientHook>,
+) -> Box<dyn ClientHook>
+where
+    VatId: 'static,
+{
+    let (fulfiller, promise) = oneshot::channel::<Result<(), Error>>();
+    let promise = promise
+        .map_err(crate::canceled_to_error)
+        .and_then(future::ready);
+    let embargo = Embargo::new(fulfiller);
+    let embargo_id = connection_state.embargoes.borrow_mut().push(embargo);
+
+    let mut message = connection_state
+        .new_outgoing_message(50)
+        .expect("no connection?"); // XXX size hint
+    {
+        let root: message::Builder = message.get_body().unwrap().init_as();
+        let mut disembargo = root.init_disembargo();
+        disembargo
+            .reborrow()
+            .init_context()
+            .set_sender_loopback(embargo_id);
+        let target = disembargo.init_target();
+
+        let redirect = connection_state.write_target(target_cap, target);
+        if redirect.is_some() {
+            panic!("Original promise target should always be from this RPC connection.")
+        }
+    }
+
+    // Make a promise which resolves to `replacement` as soon as the `Disembargo` comes back.
+    let embargo_promise = promise.map_ok(move |()| replacement);
+
+    let mut queued_client = queued::Client::new(None);
+    let weak_queued = Rc::downgrade(&queued_client.inner);
+
+    queued_client.drive(embargo_promise.then(move |result| {
+        if let Some(queued_inner) = weak_queued.upgrade() {
+            queued::ClientInner::resolve(&queued_inner, result);
+        }
+        Promise::ok(())
+    }));
+
+    let _ = message.send();
+
+    Box::new(queued_client)
 }
 
 impl<VatId> PipelineState<VatId>
@@ -2252,32 +2364,121 @@ where
     VatId: 'static,
 {
     fn resolve(state: &Rc<RefCell<Self>>, response: Result<Response<VatId>, Error>) {
-        let to_resolve = {
+        let (connection_state, question_ref, to_resolve) = {
             let tmp = state.borrow();
-            tmp.promise_clients_to_resolve.borrow_mut().drain()
-        };
-        for ((c, ops), _) in to_resolve {
-            let resolved = match response.clone() {
-                Ok(v) => match v.get() {
-                    Ok(x) => x.get_pipelined_cap(&ops),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
+            let question_ref = match &tmp.variant {
+                PipelineVariant::Waiting(question_ref) => Some(question_ref.clone()),
+                _ => None,
             };
-            if let Some(c) = c.upgrade() {
-                c.borrow_mut().resolve(resolved);
+            let to_resolve = tmp.promise_clients_to_resolve.borrow_mut().drain();
+            (tmp.connection_state.clone(), question_ref, to_resolve)
+        };
+
+        let is_connected = connection_state.connection.borrow().is_ok();
+        let mut updated_cap_table: Option<Vec<Option<Box<dyn ClientHook>>>> = None;
+        let mut embargoed_by_ops: Vec<(Vec<PipelineOp>, Box<dyn ClientHook>)> = Vec::new();
+
+        for ((weak_promise_client, received_call, ops), _) in to_resolve {
+            if let Some((_, existing_embargo)) = embargoed_by_ops
+                .iter()
+                .find(|(existing_ops, _)| pipeline_ops_eq(existing_ops, &ops))
+            {
+                if let Some(promise_client) = weak_promise_client.upgrade() {
+                    promise_client
+                        .borrow_mut()
+                        .resolve_without_embargo(Ok(existing_embargo.add_ref()));
+                }
+                continue;
+            }
+
+            let resolved = match response.as_ref() {
+                Ok(resp) => match resp.get() {
+                    Ok(reader) => reader.get_pipelined_cap(&ops),
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err.clone()),
+            };
+
+            let resolved = match resolved {
+                Ok(cap)
+                    if received_call.get()
+                        && is_connected
+                        && cap.get_brand() != connection_state.get_brand() =>
+                {
+                    let orig_brand = cap.get_brand();
+                    let orig_ptr = cap.get_ptr();
+                    let cap_index = response
+                        .as_ref()
+                        .ok()
+                        .and_then(|resp| resp.find_cap_index(orig_brand, orig_ptr));
+                    if let Some(cap_index) = cap_index {
+                        let target_cap: Box<dyn ClientHook> = if let Some(promise_client) =
+                            weak_promise_client.upgrade()
+                        {
+                            promise_client.borrow().cap.add_ref()
+                        } else if let Some(ref qref) = question_ref {
+                            let pipeline_client =
+                                PipelineClient::new(&connection_state, qref.clone(), ops.clone());
+                            Box::new(Client::from(pipeline_client))
+                        } else {
+                            unreachable!()
+                        };
+
+                        let cap_to_embargo = updated_cap_table
+                            .as_ref()
+                            .and_then(|table| {
+                                table[cap_index].as_ref().map(|existing| existing.add_ref())
+                            })
+                            .unwrap_or(cap);
+
+                        let embargoed =
+                            embargo_client(&connection_state, &*target_cap, cap_to_embargo);
+
+                        if let Ok(ref resp) = response {
+                            if updated_cap_table.is_none() {
+                                updated_cap_table = resp.clone_cap_table();
+                            }
+                            if let Some(ref mut table) = updated_cap_table {
+                                for (idx, slot) in table.iter_mut().enumerate() {
+                                    if resp.slot_matches(idx, orig_brand, orig_ptr) {
+                                        *slot = Some(embargoed.add_ref());
+                                    }
+                                }
+                            }
+                        }
+
+                        embargoed_by_ops.push((ops, embargoed.add_ref()));
+                        if let Some(promise_client) = weak_promise_client.upgrade() {
+                            promise_client
+                                .borrow_mut()
+                                .resolve_without_embargo(Ok(embargoed));
+                        }
+                        continue;
+                    }
+                    Ok(cap)
+                }
+                other => other,
+            };
+
+            if let Some(promise_client) = weak_promise_client.upgrade() {
+                promise_client.borrow_mut().resolve(resolved);
             }
         }
 
-        let new_variant = match response {
-            Ok(r) => PipelineVariant::Resolved(r),
-            Err(e) => PipelineVariant::Broken(e),
+        let response = match (response, updated_cap_table) {
+            (Ok(resp), Some(table)) => Ok(resp.with_cap_table(table)),
+            (other, _) => other,
+        };
+
+        let new_variant = match &response {
+            Ok(resp) => PipelineVariant::Resolved(resp.clone()),
+            Err(err) => PipelineVariant::Broken(err.clone()),
         };
         let _old_variant = mem::replace(&mut state.borrow_mut().variant, new_variant);
 
         let waiters = state.borrow_mut().resolution_waiters.drain();
         for (_, waiter) in waiters {
-            let _ = waiter.send(());
+            let _ = waiter.send(response.clone());
         }
     }
 }
@@ -2298,16 +2499,15 @@ impl<VatId> Pipeline<VatId> {
         let state = Rc::new(RefCell::new(PipelineState {
             variant: PipelineVariant::Waiting(question_ref),
             connection_state: connection_state.clone(),
-            redirect_later: None,
+            will_redirect: false,
             resolve_self_promise: Promise::from_future(future::pending()),
             promise_clients_to_resolve: RefCell::new(crate::sender_queue::SenderQueue::new()),
             resolution_waiters: crate::sender_queue::SenderQueue::new(),
         }));
         if let Some(redirect_later_promise) = redirect_later {
-            let fork = redirect_later_promise.shared();
             let this = Rc::downgrade(&state);
             let resolve_self_promise =
-                connection_state.eagerly_evaluate(fork.clone().then(move |response| {
+                connection_state.eagerly_evaluate(redirect_later_promise.then(move |response| {
                     let Some(state) = this.upgrade() else {
                         return Promise::err(Error::failed("dangling reference to this".into()));
                     };
@@ -2316,13 +2516,18 @@ impl<VatId> Pipeline<VatId> {
                 }));
 
             state.borrow_mut().resolve_self_promise = resolve_self_promise;
-            state.borrow_mut().redirect_later = Some(RefCell::new(fork));
+            state.borrow_mut().will_redirect = true;
         }
         Self { state }
     }
 
-    fn when_resolved(&self) -> Promise<(), Error> {
-        self.state.borrow_mut().resolution_waiters.push(())
+    fn when_resolved(&self) -> Promise<Result<Response<VatId>, Error>, Error> {
+        let state = &mut *self.state.borrow_mut();
+        match &state.variant {
+            PipelineVariant::Waiting(_) => state.resolution_waiters.push(()),
+            PipelineVariant::Resolved(response) => Promise::ok(Ok(response.clone())),
+            PipelineVariant::Broken(error) => Promise::ok(Err(error.clone())),
+        }
     }
 
     fn never_done(
@@ -2332,7 +2537,7 @@ impl<VatId> Pipeline<VatId> {
         let state = Rc::new(RefCell::new(PipelineState {
             variant: PipelineVariant::Waiting(question_ref),
             connection_state,
-            redirect_later: None,
+            will_redirect: false,
             resolve_self_promise: Promise::from_future(future::pending()),
             promise_clients_to_resolve: RefCell::new(crate::sender_queue::SenderQueue::new()),
             resolution_waiters: crate::sender_queue::SenderQueue::new(),
@@ -2356,7 +2561,7 @@ impl<VatId> PipelineHook for Pipeline<VatId> {
             PipelineState {
                 variant: PipelineVariant::Waiting(ref question_ref),
                 ref connection_state,
-                ref redirect_later,
+                will_redirect,
                 ref promise_clients_to_resolve,
                 ..
             } => {
@@ -2364,22 +2569,22 @@ impl<VatId> PipelineHook for Pipeline<VatId> {
                 let pipeline_client =
                     PipelineClient::new(connection_state, question_ref.clone(), ops.clone());
 
-                match redirect_later {
-                    Some(_r) => {
-                        let client: Client<VatId> = pipeline_client.into();
-                        let promise_client =
-                            PromiseClient::new(connection_state, Box::new(client), None);
-                        promise_clients_to_resolve
-                            .borrow_mut()
-                            .push_detach((Rc::downgrade(&promise_client), ops));
-                        let result: Client<VatId> = promise_client.into();
-                        Box::new(result)
-                    }
-                    None => {
-                        // Oh, this pipeline will never get redirected, so just return the PipelineClient.
-                        let client: Client<VatId> = pipeline_client.into();
-                        Box::new(client)
-                    }
+                if will_redirect {
+                    let client: Client<VatId> = pipeline_client.into();
+                    let promise_client =
+                        PromiseClient::new(connection_state, Box::new(client), None);
+                    let received_call = promise_client.borrow().received_call.clone();
+                    promise_clients_to_resolve.borrow_mut().push_detach((
+                        Rc::downgrade(&promise_client),
+                        received_call,
+                        ops,
+                    ));
+                    let result: Client<VatId> = promise_client.into();
+                    Box::new(result)
+                } else {
+                    // Oh, this pipeline will never get redirected, so just return the PipelineClient.
+                    let client: Client<VatId> = pipeline_client.into();
+                    Box::new(client)
                 }
             }
             PipelineState {
@@ -2576,46 +2781,27 @@ impl<VatId> ResultsHook for Results<VatId> {
         Ok(())
     }
 
-    fn tail_call(self: Box<Self>, _request: Box<dyn RequestHook>) -> Promise<(), Error> {
-        unimplemented!()
+    fn tail_call(self: Box<Self>, request: Box<dyn RequestHook>) -> Promise<(), Error> {
+        let (promise, _pipeline) = self.direct_tail_call(request);
+        promise
     }
 
     fn direct_tail_call(
         mut self: Box<Self>,
         request: Box<dyn RequestHook>,
     ) -> (Promise<(), Error>, Box<dyn PipelineHook>) {
-        match (self.inner.take(), self.results_done_fulfiller.take()) {
-            (Some(inner), Some(fulfiller)) => {
-                let state = inner.connection_state.clone();
-                if request.get_brand() == state.get_brand() && !inner.redirect_results {
-                    // The tail call is headed towards the peer that called us in the first place, so we can
-                    // optimize out the return trip.
-                    if let Some((question_id, promise, pipeline)) = request.tail_send() {
-                        let mut message = state.new_outgoing_message(100).expect("no connection?"); // size hint?
-
-                        {
-                            let root: message::Builder = message.get_body().unwrap().init_as();
-                            let mut ret = root.init_return();
-                            ret.set_answer_id(inner.answer_id);
-                            ret.set_release_param_caps(false);
-                            ret.set_take_from_other_question(question_id);
-                        }
-                        let _ = message.send();
-
-                        // TODO cleanupanswertable
-
-                        let _ = fulfiller.send(inner); // ??
-                        return (promise, pipeline);
-                    }
-                    unimplemented!()
-                } else {
-                    unimplemented!()
-                }
-            }
-            _ => {
-                unreachable!();
+        let ::capnp::capability::RemotePromise { promise, pipeline } = request.send();
+        let pipeline_hook: Box<dyn PipelineHook> = Box::new(crate::TypelessPipelineHook(pipeline));
+        if let Some(ref mut inner) = self.inner {
+            if let Some(sender) = inner.pipeline_sender.take() {
+                sender.complete(pipeline_hook.add_ref());
             }
         }
+        let copy_promise = Promise::from_future(async move {
+            let response = promise.await?;
+            self.get()?.set_as(response.get()?)
+        });
+        (copy_promise, pipeline_hook)
     }
 
     fn allow_cancellation(&self) {
@@ -2999,7 +3185,7 @@ where
     is_resolved: bool,
     cap: Box<dyn ClientHook>,
     import_id: Option<ImportId>,
-    received_call: bool,
+    received_call: Rc<Cell<bool>>,
     resolution_waiters: crate::sender_queue::SenderQueue<(), Box<dyn ClientHook>>,
 }
 
@@ -3014,7 +3200,7 @@ impl<VatId> PromiseClient<VatId> {
             is_resolved: false,
             cap: initial,
             import_id,
-            received_call: false,
+            received_call: Rc::new(Cell::new(false)),
             resolution_waiters: crate::sender_queue::SenderQueue::new(),
         }))
     }
@@ -3028,7 +3214,7 @@ impl<VatId> PromiseClient<VatId> {
         let is_connected = connection_state.connection.borrow().is_ok();
         let replacement_brand = replacement.get_brand();
         if replacement_brand != connection_state.get_brand()
-            && self.received_call
+            && self.received_call.get()
             && !is_error
             && is_connected
         {
@@ -3036,50 +3222,18 @@ impl<VatId> PromiseClient<VatId> {
             // to the promise.  We need to make sure those calls echo back to us before we allow new
             // calls to go directly to the local capability, so we need to set a local embargo and send
             // a `Disembargo` to echo through the peer.
-            let (fulfiller, promise) = oneshot::channel::<Result<(), Error>>();
-            let promise = promise
-                .map_err(crate::canceled_to_error)
-                .and_then(future::ready);
-            let embargo = Embargo::new(fulfiller);
-            let embargo_id = connection_state.embargoes.borrow_mut().push(embargo);
-
-            let mut message = connection_state
-                .new_outgoing_message(50)
-                .expect("no connection?"); // XXX size hint
-            {
-                let root: message::Builder = message.get_body().unwrap().init_as();
-                let mut disembargo = root.init_disembargo();
-                disembargo
-                    .reborrow()
-                    .init_context()
-                    .set_sender_loopback(embargo_id);
-                let target = disembargo.init_target();
-
-                let redirect = connection_state.write_target(&*self.cap, target);
-                if redirect.is_some() {
-                    panic!("Original promise target should always be from this RPC connection.")
-                }
-            }
-
-            // Make a promise which resolves to `replacement` as soon as the `Disembargo` comes back.
-            let embargo_promise = promise.map_ok(move |()| replacement);
-
-            let mut queued_client = queued::Client::new(None);
-            let weak_queued = Rc::downgrade(&queued_client.inner);
-
-            queued_client.drive(embargo_promise.then(move |r| {
-                if let Some(q) = weak_queued.upgrade() {
-                    queued::ClientInner::resolve(&q, r);
-                }
-                Promise::ok(())
-            }));
-
-            // We need to queue up calls in the meantime, so we'll resolve ourselves to a local promise
-            // client instead.
-            replacement = Box::new(queued_client);
-
-            let _ = message.send();
+            replacement = embargo_client(&connection_state, &*self.cap, replacement);
         }
+
+        self.resolve_without_embargo(Ok(replacement));
+    }
+
+    fn resolve_without_embargo(&mut self, replacement: Result<Box<dyn ClientHook>, Error>) {
+        let replacement = match replacement {
+            Ok(v) => v,
+            Err(e) => broken::new_cap(e),
+        };
+        let connection_state = self.connection_state.clone();
 
         for ((), waiter) in self.resolution_waiters.drain() {
             let _ = waiter.send(replacement.clone());
@@ -3203,7 +3357,7 @@ impl<VatId> Client<VatId> {
                 None
             }
             ClientVariant::Promise(promise_client) => {
-                promise_client.borrow_mut().received_call = true;
+                promise_client.borrow().received_call.set(true);
                 self.connection_state
                     .write_target(&*promise_client.borrow().cap, target)
             }
@@ -3239,7 +3393,7 @@ impl<VatId> Client<VatId> {
                 None
             }
             ClientVariant::Promise(promise_client) => {
-                promise_client.borrow_mut().received_call = true;
+                promise_client.borrow().received_call.set(true);
 
                 ConnectionState::write_descriptor(
                     &self.connection_state.clone(),
@@ -3301,9 +3455,11 @@ impl<VatId> ClientHook for Client<VatId> {
         interface_id: u64,
         method_id: u16,
         params: Box<dyn ParamsHook>,
-        mut results: Box<dyn ResultsHook>,
+        results: Box<dyn ResultsHook>,
     ) -> Promise<(), Error> {
-        // Implement call() by copying params and results messages.
+        if let Some(resolved) = self.get_resolved() {
+            return resolved.call(interface_id, method_id, params, results);
+        }
 
         let maybe_request = params.get().and_then(|p| {
             let mut request = p
@@ -3315,22 +3471,8 @@ impl<VatId> ClientHook for Client<VatId> {
 
         match maybe_request {
             Err(e) => Promise::err(e),
-            Ok(request) => {
-                let ::capnp::capability::RemotePromise { promise, .. } = request.send();
-
-                Promise::from_future(async move {
-                    let response = promise.await?;
-                    results.get()?.set_as(response.get()?)?;
-                    Ok(())
-                })
-            }
+            Ok(request) => results.tail_call(request.hook),
         }
-        // TODO implement this in terms of direct tail call.
-        // We can and should propagate cancellation.
-        // (TODO ?)
-        // context -> allowCancellation();
-
-        //results.direct_tail_call(request.hook)
     }
 
     fn get_ptr(&self) -> usize {
@@ -4252,5 +4394,904 @@ mod request_size_tests {
         request.get().initn_as::<capnp::data::Builder>(PARAMS_BYTES);
         drop(request.send());
         assert_eq!(recorded.borrow().sent_segment_counts, [1]);
+    }
+}
+
+#[cfg(test)]
+mod pipelining_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Wake, Waker};
+
+    struct FlagWaker(AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn pump(task_sets: &mut [&mut Pin<Box<TaskSet<Error>>>]) {
+        let flag = Arc::new(FlagWaker(AtomicBool::new(true)));
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..256 {
+            if !flag.0.swap(false, Ordering::SeqCst) {
+                break;
+            }
+            for task_set in task_sets.iter_mut() {
+                let _ = task_set.as_mut().poll(&mut cx);
+            }
+        }
+    }
+
+    struct MemChannel {
+        queue: VecDeque<Rc<capnp::message::Builder<capnp::message::HeapAllocator>>>,
+        waiter: Option<
+            oneshot::Sender<Option<Rc<capnp::message::Builder<capnp::message::HeapAllocator>>>>,
+        >,
+        closed: bool,
+        paused: bool,
+        sent_count: usize,
+        call_targets: Vec<String>,
+    }
+
+    impl MemChannel {
+        fn new() -> Rc<RefCell<Self>> {
+            Rc::new(RefCell::new(Self {
+                queue: VecDeque::new(),
+                waiter: None,
+                closed: false,
+                paused: false,
+                sent_count: 0,
+                call_targets: Vec::new(),
+            }))
+        }
+
+        fn push(&mut self, msg: Rc<capnp::message::Builder<capnp::message::HeapAllocator>>) {
+            self.sent_count += 1;
+            if let Ok(reader) = msg.get_root_as_reader::<message::Reader>() {
+                if let Ok(message::Call(Ok(call))) = reader.which() {
+                    let desc = match call.get_target().and_then(|target| Ok(target.which()?)) {
+                        Ok(crate::rpc_capnp::message_target::ImportedCap(id)) => {
+                            format!("import:{id}:m{}", call.get_method_id())
+                        }
+                        Ok(crate::rpc_capnp::message_target::PromisedAnswer(Ok(pa))) => {
+                            format!("promise:{}:m{}", pa.get_question_id(), call.get_method_id())
+                        }
+                        _ => format!("other:m{}", call.get_method_id()),
+                    };
+                    self.call_targets.push(desc);
+                }
+            }
+            if !self.paused {
+                if let Some(waiter) = self.waiter.take() {
+                    let _ = waiter.send(Some(msg));
+                    return;
+                }
+            }
+            self.queue.push_back(msg);
+        }
+
+        fn set_paused(&mut self, paused: bool) {
+            self.paused = paused;
+            if !paused {
+                self.deliver_one();
+            }
+        }
+
+        fn deliver_one(&mut self) -> bool {
+            if let Some(waiter) = self.waiter.take() {
+                if let Some(msg) = self.queue.pop_front() {
+                    let _ = waiter.send(Some(msg));
+                    return true;
+                }
+                if self.closed {
+                    let _ = waiter.send(None);
+                    return true;
+                }
+                self.waiter = Some(waiter);
+            }
+            false
+        }
+
+        fn close(&mut self) {
+            self.closed = true;
+            if !self.paused {
+                if let Some(waiter) = self.waiter.take() {
+                    let _ = waiter.send(None);
+                }
+            }
+        }
+    }
+
+    struct MemIncomingMessage(Rc<capnp::message::Builder<capnp::message::HeapAllocator>>);
+
+    impl crate::IncomingMessage for MemIncomingMessage {
+        fn get_body(&self) -> capnp::Result<any_pointer::Reader<'_>> {
+            self.0.get_root_as_reader()
+        }
+    }
+
+    struct MemOutgoingMessage {
+        message: capnp::message::Builder<capnp::message::HeapAllocator>,
+        tx: Rc<RefCell<MemChannel>>,
+    }
+
+    impl crate::OutgoingMessage for MemOutgoingMessage {
+        fn get_body(&mut self) -> capnp::Result<any_pointer::Builder<'_>> {
+            self.message.get_root()
+        }
+
+        fn get_body_as_reader(&self) -> capnp::Result<any_pointer::Reader<'_>> {
+            self.message.get_root_as_reader()
+        }
+
+        fn send(
+            self: Box<Self>,
+        ) -> (
+            Promise<(), Error>,
+            Rc<capnp::message::Builder<capnp::message::HeapAllocator>>,
+        ) {
+            let msg = Rc::new(self.message);
+            self.tx.borrow_mut().push(msg.clone());
+            (Promise::ok(()), msg)
+        }
+
+        fn take(self: Box<Self>) -> capnp::message::Builder<capnp::message::HeapAllocator> {
+            self.message
+        }
+
+        fn size_in_words(&self) -> usize {
+            self.message.size_in_words()
+        }
+    }
+
+    struct MemConnection {
+        tx: Rc<RefCell<MemChannel>>,
+        rx: Rc<RefCell<MemChannel>>,
+    }
+
+    impl MemConnection {
+        fn pair() -> (
+            Box<dyn crate::Connection<()>>,
+            Box<dyn crate::Connection<()>>,
+            Rc<RefCell<MemChannel>>,
+            Rc<RefCell<MemChannel>>,
+        ) {
+            let a_to_b = MemChannel::new();
+            let b_to_a = MemChannel::new();
+            let conn_a = Box::new(Self {
+                tx: a_to_b.clone(),
+                rx: b_to_a.clone(),
+            });
+            let conn_b = Box::new(Self {
+                tx: b_to_a.clone(),
+                rx: a_to_b.clone(),
+            });
+            (conn_a, conn_b, a_to_b, b_to_a)
+        }
+    }
+
+    impl crate::Connection<()> for MemConnection {
+        fn get_peer_vat_id(&self) {}
+
+        fn new_outgoing_message(
+            &mut self,
+            first_segment_word_size: u32,
+        ) -> Box<dyn crate::OutgoingMessage> {
+            Box::new(MemOutgoingMessage {
+                message: capnp::message::Builder::new(
+                    capnp::message::HeapAllocator::new()
+                        .first_segment_words(first_segment_word_size.max(8)),
+                ),
+                tx: self.tx.clone(),
+            })
+        }
+
+        fn receive_incoming_message(
+            &mut self,
+        ) -> Promise<Option<Box<dyn crate::IncomingMessage>>, Error> {
+            let mut rx = self.rx.borrow_mut();
+            if !rx.paused {
+                if let Some(msg) = rx.queue.pop_front() {
+                    return Promise::ok(Some(Box::new(MemIncomingMessage(msg))));
+                }
+                if rx.closed {
+                    return Promise::ok(None);
+                }
+            }
+            let (tx, rx_oneshot) = oneshot::channel();
+            rx.waiter = Some(tx);
+            Promise::from_future(async move {
+                match rx_oneshot.await {
+                    Ok(Some(msg)) => Ok(Some(
+                        Box::new(MemIncomingMessage(msg)) as Box<dyn crate::IncomingMessage>
+                    )),
+                    Ok(None) | Err(_) => Ok(None),
+                }
+            })
+        }
+
+        fn shutdown(&mut self, _: capnp::Result<()>) -> Promise<(), Error> {
+            self.tx.borrow_mut().close();
+            Promise::ok(())
+        }
+    }
+
+    fn connect_pair(
+        left_bootstrap: Box<dyn ClientHook>,
+        right_bootstrap: Box<dyn ClientHook>,
+    ) -> (
+        Pin<Box<TaskSet<Error>>>,
+        Rc<ConnectionState<()>>,
+        Pin<Box<TaskSet<Error>>>,
+        Rc<ConnectionState<()>>,
+        Rc<RefCell<MemChannel>>,
+        Rc<RefCell<MemChannel>>,
+    ) {
+        let (conn_l, conn_r, l_to_r, r_to_l) = MemConnection::pair();
+        let (disc_l, _disc_l_rx) = oneshot::channel();
+        let (disc_r, _disc_r_rx) = oneshot::channel();
+        let (tasks_l, state_l) = ConnectionState::new(left_bootstrap, conn_l, disc_l);
+        let (tasks_r, state_r) = ConnectionState::new(right_bootstrap, conn_r, disc_r);
+        (
+            Box::pin(tasks_l),
+            state_l,
+            Box::pin(tasks_r),
+            state_r,
+            l_to_r,
+            r_to_l,
+        )
+    }
+
+    fn unused_bootstrap() -> Box<dyn ClientHook> {
+        broken::new_cap(Error::failed("unused bootstrap".into()))
+    }
+
+    #[derive(Clone)]
+    struct GatedChainServer {
+        events: Rc<RefCell<Vec<String>>>,
+        stage1_gate: Rc<RefCell<Option<oneshot::Receiver<Result<(), Error>>>>>,
+        stage2_gate: Rc<RefCell<Option<oneshot::Receiver<Result<(), Error>>>>>,
+        stage1_canceled: Rc<Cell<bool>>,
+    }
+
+    struct CancelFlag(Rc<Cell<bool>>, bool);
+    impl Drop for CancelFlag {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.set(true);
+            }
+        }
+    }
+
+    impl capnp::capability::Server for GatedChainServer {
+        fn dispatch_call(
+            self,
+            _interface_id: u64,
+            method_id: u16,
+            _params: capnp::capability::Params<any_pointer::Owned>,
+            mut results: capnp::capability::Results<any_pointer::Owned>,
+        ) -> capnp::capability::DispatchCallResult {
+            match method_id {
+                0 => {
+                    self.events.borrow_mut().push("stage1".into());
+                    let gate = self.stage1_gate.borrow_mut().take();
+                    let next = self.clone();
+                    let canceled = self.stage1_canceled.clone();
+                    let promise = Promise::from_future(async move {
+                        let mut flag = CancelFlag(canceled, false);
+                        if let Some(rx) = gate {
+                            rx.await.map_err(crate::canceled_to_error)??;
+                        }
+                        flag.1 = true;
+                        let cap: Box<dyn ClientHook> = Box::new(local::Client::new(next));
+                        results
+                            .get()
+                            .init_as::<payload::Builder>()
+                            .get_content()
+                            .set_as_capability(cap);
+                        Ok(())
+                    });
+                    capnp::capability::DispatchCallResult::new(promise, false)
+                }
+                1 => {
+                    self.events.borrow_mut().push("stage2".into());
+                    let gate = self.stage2_gate.borrow_mut().take();
+                    let next = self.clone();
+                    let promise = Promise::from_future(async move {
+                        if let Some(rx) = gate {
+                            rx.await.map_err(crate::canceled_to_error)??;
+                        }
+                        let cap: Box<dyn ClientHook> = Box::new(local::Client::new(next));
+                        results
+                            .get()
+                            .init_as::<payload::Builder>()
+                            .get_content()
+                            .set_as_capability(cap);
+                        Ok(())
+                    });
+                    capnp::capability::DispatchCallResult::new(promise, false)
+                }
+                2 => {
+                    self.events.borrow_mut().push("stage3".into());
+                    results.get().set_as::<capnp::text::Owned>("done").unwrap();
+                    capnp::capability::DispatchCallResult::new(Promise::ok(()), false)
+                }
+                _ => capnp::capability::DispatchCallResult::new(
+                    Promise::err(Error::unimplemented("unknown method".into())),
+                    false,
+                ),
+            }
+        }
+
+        fn as_ptr(&self) -> usize {
+            Rc::as_ptr(&self.events) as usize
+        }
+    }
+
+    #[test]
+    fn cross_connection_chained_pipelining_reaches_backend_before_first_return() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (gate1_tx, gate1_rx) = oneshot::channel();
+        let (gate2_tx, gate2_rx) = oneshot::channel();
+        let backend = GatedChainServer {
+            events: events.clone(),
+            stage1_gate: Rc::new(RefCell::new(Some(gate1_rx))),
+            stage2_gate: Rc::new(RefCell::new(Some(gate2_rx))),
+            stage1_canceled: Rc::new(Cell::new(false)),
+        };
+
+        // B <-> C
+        let (mut tasks_b_to_c, state_b_to_c, mut tasks_c, _state_c, b_to_c_wire, _c_to_b_wire) =
+            connect_pair(unused_bootstrap(), Box::new(local::Client::new(backend)));
+        let c_bootstrap = ConnectionState::bootstrap(&state_b_to_c);
+
+        // A <-> B (B directly exports its remote handle to C)
+        let (mut tasks_a, state_a, mut tasks_b_from_a, _state_b_from_a, _a_to_b, _b_to_a) =
+            connect_pair(unused_bootstrap(), c_bootstrap);
+        let b_bootstrap = ConnectionState::bootstrap(&state_a);
+
+        // A fires a 3-stage pipelined burst: stage1 -> stage2 -> stage3.
+        let call1 = b_bootstrap.new_call(0, 0, None).send();
+        let stage2_cap = call1.pipeline.get_pointer_field(0).as_cap();
+        let call2 = stage2_cap.new_call(0, 1, None).send();
+        let stage3_cap = call2.pipeline.get_pointer_field(0).as_cap();
+        let mut call3 = call3_promise(stage3_cap.new_call(0, 2, None).send().promise);
+
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+
+        // Before C has returned from stage1, B must already have pipelined BOTH
+        // stage2 and stage3 onto the B -> C wire as PromisedAnswer calls.
+        assert_eq!(*events.borrow(), vec!["stage1"]);
+        assert_eq!(
+            b_to_c_wire.borrow().call_targets,
+            vec!["promise:0:m0", "promise:1:m1", "promise:2:m2"]
+        );
+        assert!(call3.as_mut().now_or_never().is_none());
+
+        // Release stage1: C dispatches stage2 immediately without waiting for another RTT from A.
+        gate1_tx.send(Ok(())).unwrap();
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+        assert_eq!(*events.borrow(), vec!["stage1", "stage2"]);
+        assert!(call3.as_mut().now_or_never().is_none());
+
+        // Release stage2: C dispatches stage3 and A receives "done".
+        gate2_tx.send(Ok(())).unwrap();
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+        assert_eq!(*events.borrow(), vec!["stage1", "stage2", "stage3"]);
+        assert_eq!(call3.as_mut().now_or_never().unwrap().unwrap(), "done");
+
+        drop(call1);
+        drop(call2);
+    }
+
+    fn call3_promise(
+        promise: Promise<capnp::capability::Response<any_pointer::Owned>, Error>,
+    ) -> Pin<Box<Promise<String, Error>>> {
+        Box::pin(Promise::from_future(async move {
+            let resp = promise.await?;
+            Ok(resp
+                .get()?
+                .get_as::<capnp::text::Reader>()?
+                .to_str()?
+                .to_string())
+        }))
+    }
+
+    #[derive(Clone)]
+    struct SetPipelineForwardServer {
+        remote_cap: Box<dyn ClientHook>,
+        post_pipeline_gate: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    }
+
+    impl capnp::capability::Server for SetPipelineForwardServer {
+        fn dispatch_call(
+            self,
+            _interface_id: u64,
+            method_id: u16,
+            _params: capnp::capability::Params<any_pointer::Owned>,
+            mut results: capnp::capability::Results<any_pointer::Owned>,
+        ) -> capnp::capability::DispatchCallResult {
+            assert_eq!(method_id, 0);
+            let remote_cap = self.remote_cap.add_ref();
+            let gate = self.post_pipeline_gate.borrow_mut().take();
+            let promise = Promise::from_future(async move {
+                results
+                    .get()
+                    .init_as::<payload::Builder>()
+                    .get_content()
+                    .set_as_capability(remote_cap);
+                results.set_pipeline()?;
+                if let Some(rx) = gate {
+                    rx.await.map_err(crate::canceled_to_error)?;
+                }
+                Ok(())
+            });
+            capnp::capability::DispatchCallResult::new(promise, false)
+        }
+
+        fn as_ptr(&self) -> usize {
+            Rc::as_ptr(&self.post_pipeline_gate) as usize
+        }
+    }
+
+    #[test]
+    fn queued_server_set_pipeline_forwards_pipelined_calls_over_rpc() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = GatedChainServer {
+            events: events.clone(),
+            stage1_gate: Rc::new(RefCell::new(None)),
+            stage2_gate: Rc::new(RefCell::new(None)),
+            stage1_canceled: Rc::new(Cell::new(false)),
+        };
+        let (mut tasks_b_to_c, state_b_to_c, mut tasks_c, _state_c, _b_to_c, _c_to_b) =
+            connect_pair(unused_bootstrap(), Box::new(local::Client::new(backend)));
+        let c_bootstrap = ConnectionState::bootstrap(&state_b_to_c);
+
+        let (post_tx, post_rx) = oneshot::channel();
+        let proxy = SetPipelineForwardServer {
+            remote_cap: c_bootstrap,
+            post_pipeline_gate: Rc::new(RefCell::new(Some(post_rx))),
+        };
+        let (mut tasks_a, state_a, mut tasks_b_from_a, _state_b_from_a, _a_to_b, _b_to_a) =
+            connect_pair(unused_bootstrap(), Box::new(local::Client::new(proxy)));
+        let b_bootstrap = ConnectionState::bootstrap(&state_a);
+
+        // A sends call1 -> call2 (stage2 on C) -> call3 (stage3 on C) while B is
+        // still blocked AFTER set_pipeline().
+        let mut call1 = b_bootstrap.new_call(0, 0, None).send();
+        let remote_on_c = call1.pipeline.get_pointer_field(0).as_cap();
+        let call2 = remote_on_c.new_call(0, 1, None).send();
+        let stage3 = call2.pipeline.get_pointer_field(0).as_cap();
+        let mut call3 = call3_promise(stage3.new_call(0, 2, None).send().promise);
+
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+
+        // call3 completed on C even though call1 on B is still blocked after set_pipeline()!
+        assert_eq!(*events.borrow(), vec!["stage2", "stage3"]);
+        assert_eq!(call3.as_mut().now_or_never().unwrap().unwrap(), "done");
+        assert!((&mut call1.promise).now_or_never().is_none());
+
+        post_tx.send(()).unwrap();
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+        assert!((&mut call1.promise).now_or_never().unwrap().is_ok());
+        drop(call2);
+    }
+
+    #[test]
+    fn cross_connection_pipelined_error_propagates() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (gate1_tx, gate1_rx) = oneshot::channel();
+        let backend = GatedChainServer {
+            events,
+            stage1_gate: Rc::new(RefCell::new(Some(gate1_rx))),
+            stage2_gate: Rc::new(RefCell::new(None)),
+            stage1_canceled: Rc::new(Cell::new(false)),
+        };
+        let (mut tasks_b_to_c, state_b_to_c, mut tasks_c, _state_c, _b_to_c, _c_to_b) =
+            connect_pair(unused_bootstrap(), Box::new(local::Client::new(backend)));
+        let c_bootstrap = ConnectionState::bootstrap(&state_b_to_c);
+        let (mut tasks_a, state_a, mut tasks_b_from_a, _state_b_from_a, _a_to_b, _b_to_a) =
+            connect_pair(unused_bootstrap(), c_bootstrap);
+        let b_bootstrap = ConnectionState::bootstrap(&state_a);
+
+        let mut call1 = b_bootstrap.new_call(0, 0, None).send();
+        let stage2 = call1.pipeline.get_pointer_field(0).as_cap();
+        let mut call2 = stage2.new_call(0, 1, None).send();
+        let stage3 = call2.pipeline.get_pointer_field(0).as_cap();
+        let mut call3 = call3_promise(stage3.new_call(0, 2, None).send().promise);
+
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+        gate1_tx.send(Err(Error::failed("boom".into()))).unwrap();
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+
+        let Err(err1) = (&mut call1.promise).now_or_never().unwrap() else {
+            panic!("expected call1 error");
+        };
+        assert!(err1.extra().contains("boom"), "unexpected error: {err1}");
+        let Err(err2) = (&mut call2.promise).now_or_never().unwrap() else {
+            panic!("expected call2 error");
+        };
+        assert!(err2.extra().contains("boom"), "unexpected error: {err2}");
+        let err3 = call3.as_mut().now_or_never().unwrap().unwrap_err();
+        assert!(err3.extra().contains("boom"), "unexpected error: {err3}");
+    }
+
+    #[test]
+    fn cross_connection_cancellation_propagates_finish() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_gate1_tx, gate1_rx) = oneshot::channel();
+        let canceled = Rc::new(Cell::new(false));
+        let backend = GatedChainServer {
+            events: events.clone(),
+            stage1_gate: Rc::new(RefCell::new(Some(gate1_rx))),
+            stage2_gate: Rc::new(RefCell::new(None)),
+            stage1_canceled: canceled.clone(),
+        };
+        let (mut tasks_b_to_c, state_b_to_c, mut tasks_c, _state_c, _b_to_c, _c_to_b) =
+            connect_pair(unused_bootstrap(), Box::new(local::Client::new(backend)));
+        let c_bootstrap = ConnectionState::bootstrap(&state_b_to_c);
+        let (mut tasks_a, state_a, mut tasks_b_from_a, _state_b_from_a, _a_to_b, _b_to_a) =
+            connect_pair(unused_bootstrap(), c_bootstrap);
+        let b_bootstrap = ConnectionState::bootstrap(&state_a);
+
+        let call1 = b_bootstrap.new_call(0, 0, None).send();
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+        assert_eq!(*events.borrow(), vec!["stage1"]);
+        assert!(!canceled.get());
+
+        // Drop both promise and pipeline on A -> Finish must cancel the forwarded call on C.
+        drop(call1);
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+        assert!(canceled.get());
+    }
+
+    #[derive(Clone)]
+    struct RecorderServer {
+        recorded: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl capnp::capability::Server for RecorderServer {
+        fn dispatch_call(
+            self,
+            _interface_id: u64,
+            _method_id: u16,
+            params: capnp::capability::Params<any_pointer::Owned>,
+            mut results: capnp::capability::Results<any_pointer::Owned>,
+        ) -> capnp::capability::DispatchCallResult {
+            let label = params
+                .get()
+                .unwrap()
+                .get_as::<capnp::text::Reader>()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            self.recorded.borrow_mut().push(label.clone());
+            results
+                .get()
+                .set_as::<capnp::text::Owned>(label.as_str())
+                .unwrap();
+            capnp::capability::DispatchCallResult::new(Promise::ok(()), false)
+        }
+
+        fn as_ptr(&self) -> usize {
+            Rc::as_ptr(&self.recorded) as usize
+        }
+    }
+
+    #[derive(Clone)]
+    struct EchoCapServer {
+        gate: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    }
+
+    impl capnp::capability::Server for EchoCapServer {
+        fn dispatch_call(
+            self,
+            _interface_id: u64,
+            _method_id: u16,
+            params: capnp::capability::Params<any_pointer::Owned>,
+            mut results: capnp::capability::Results<any_pointer::Owned>,
+        ) -> capnp::capability::DispatchCallResult {
+            let cap = params
+                .get()
+                .unwrap()
+                .get_as::<payload::Reader>()
+                .unwrap()
+                .get_content()
+                .get_as_capability::<capnp::capability::Client>()
+                .unwrap()
+                .hook;
+            let gate = self.gate.borrow_mut().take();
+            let promise = Promise::from_future(async move {
+                if let Some(rx) = gate {
+                    rx.await.map_err(crate::canceled_to_error)?;
+                }
+                results
+                    .get()
+                    .init_as::<payload::Builder>()
+                    .get_content()
+                    .set_as_capability(cap);
+                Ok(())
+            });
+            capnp::capability::DispatchCallResult::new(promise, false)
+        }
+
+        fn as_ptr(&self) -> usize {
+            Rc::as_ptr(&self.gate) as usize
+        }
+    }
+
+    #[test]
+    fn three_vat_loopback_preserves_e_order_with_dropped_promise_client() {
+        let (gate_tx, gate_rx) = oneshot::channel();
+        let backend = EchoCapServer {
+            gate: Rc::new(RefCell::new(Some(gate_rx))),
+        };
+
+        // B <-> C
+        let (mut tasks_b_to_c, state_b_to_c, mut tasks_c, _state_c, _b_to_c, c_to_b_wire) =
+            connect_pair(unused_bootstrap(), Box::new(local::Client::new(backend)));
+        let c_bootstrap = ConnectionState::bootstrap(&state_b_to_c);
+
+        // A <-> B
+        let (mut tasks_a, state_a, mut tasks_b_from_a, _state_b_from_a, _a_to_b, _b_to_a) =
+            connect_pair(unused_bootstrap(), c_bootstrap);
+        let b_bootstrap = ConnectionState::bootstrap(&state_a);
+
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let local_recorder: Box<dyn ClientHook> = Box::new(local::Client::new(RecorderServer {
+            recorded: recorded.clone(),
+        }));
+
+        // A calls B.echoCap(local_recorder) -> forwarded to C (gated).
+        let mut req1 = b_bootstrap.new_call(0, 0, None);
+        req1.get()
+            .init_as::<payload::Builder>()
+            .get_content()
+            .set_as_capability(local_recorder);
+        let mut call1 = req1.send();
+
+        // While call1 is still pending, A pipelines call2("first") on call1's result.
+        let pipelined_recorder = call1.pipeline.get_pointer_field(0).as_cap();
+        let mut req2 = pipelined_recorder.new_call(0, 1, None);
+        req2.get().set_as::<capnp::text::Owned>("first").unwrap();
+        let mut call2 = call3_promise(req2.send().promise);
+
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+        assert!(recorded.borrow().is_empty());
+
+        // Pause C -> B so we can deliver ONLY Return(call1) to B while Call("first")
+        // is still in transit from C -> B.
+        c_to_b_wire.borrow_mut().set_paused(true);
+        gate_tx.send(()).unwrap();
+        pump(&mut [&mut tasks_c]);
+
+        // Deliver exactly one message (Return(call1)) from C -> B, leaving Call("first") queued.
+        assert!(c_to_b_wire.borrow_mut().deliver_one());
+        pump(&mut [&mut tasks_a, &mut tasks_b_from_a, &mut tasks_b_to_c]);
+
+        // A receives Return(call1), extracts the returned capability, and immediately calls "second".
+        let resp1 = (&mut call1.promise).now_or_never().unwrap().unwrap();
+        let returned_recorder = resp1
+            .get()
+            .unwrap()
+            .get_as::<payload::Reader>()
+            .unwrap()
+            .get_content()
+            .get_as_capability::<capnp::capability::Client>()
+            .unwrap()
+            .hook;
+        let mut req3 = returned_recorder.new_call(0, 1, None);
+        req3.get().set_as::<capnp::text::Owned>("second").unwrap();
+        let mut call3 = call3_promise(req3.send().promise);
+
+        // Pump A and B while Call("first") is still paused on C -> B:
+        // "second" MUST stay embargoed and NOT execute ahead of "first".
+        pump(&mut [&mut tasks_a, &mut tasks_b_from_a, &mut tasks_b_to_c]);
+        assert!(
+            recorded.borrow().is_empty(),
+            "second call bypassed embargo ahead of first: {:?}",
+            recorded.borrow()
+        );
+
+        // Unpause C -> B: "first" arrives, Disembargo echoes back, then "second" runs.
+        c_to_b_wire.borrow_mut().set_paused(false);
+        pump(&mut [
+            &mut tasks_a,
+            &mut tasks_b_from_a,
+            &mut tasks_b_to_c,
+            &mut tasks_c,
+        ]);
+
+        assert_eq!(call2.as_mut().now_or_never().unwrap().unwrap(), "first");
+        assert_eq!(call3.as_mut().now_or_never().unwrap().unwrap(), "second");
+        assert_eq!(*recorded.borrow(), vec!["first", "second"]);
+    }
+
+    #[test]
+    fn local_tail_call_and_reentrant_queued_resolve_do_not_panic() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = GatedChainServer {
+            events: events.clone(),
+            stage1_gate: Rc::new(RefCell::new(None)),
+            stage2_gate: Rc::new(RefCell::new(None)),
+            stage1_canceled: Rc::new(Cell::new(false)),
+        };
+        let (mut tasks_client, state_client, mut tasks_server, _state_server, _tx, _rx) =
+            connect_pair(unused_bootstrap(), Box::new(local::Client::new(backend)));
+        let rpc_client = ConnectionState::bootstrap(&state_client);
+
+        // Queue two chained calls behind an unresolved queued::Client, including a
+        // re-entrant capability parameter referencing the same queued::Client.
+        let queued_client = queued::Client::new(None);
+        let queued_inner = queued_client.inner.clone();
+        let queued_hook: Box<dyn ClientHook> = Box::new(queued_client);
+
+        let mut req1 = queued_hook.new_call(0, 0, None);
+        req1.get()
+            .init_as::<payload::Builder>()
+            .get_content()
+            .set_as_capability(queued_hook.add_ref());
+        let call1 = req1.send();
+        let stage2 = call1.pipeline.get_pointer_field(0).as_cap();
+        let call2 = stage2.new_call(0, 1, None).send();
+        let stage3 = call2.pipeline.get_pointer_field(0).as_cap();
+        let mut call3 = call3_promise(stage3.new_call(0, 2, None).send().promise);
+
+        // Resolving queued::Client into rpc_client synchronously drains queued calls
+        // through local::Results::tail_call without RefCell double-borrow panics.
+        queued::ClientInner::resolve(&queued_inner, Ok(rpc_client));
+
+        pump(&mut [&mut tasks_client, &mut tasks_server]);
+        assert_eq!(*events.borrow(), vec!["stage1", "stage2", "stage3"]);
+        assert_eq!(call3.as_mut().now_or_never().unwrap().unwrap(), "done");
+        drop(call1);
+        drop(call2);
+    }
+
+    #[derive(Clone)]
+    struct InvokeParamCapServer;
+
+    impl capnp::capability::Server for InvokeParamCapServer {
+        fn dispatch_call(
+            self,
+            _interface_id: u64,
+            _method_id: u16,
+            params: capnp::capability::Params<any_pointer::Owned>,
+            _results: capnp::capability::Results<any_pointer::Owned>,
+        ) -> capnp::capability::DispatchCallResult {
+            let cap = match params
+                .get()
+                .and_then(|reader| reader.get_as::<payload::Reader>())
+                .and_then(|payload_reader| {
+                    payload_reader
+                        .get_content()
+                        .get_as_capability::<capnp::capability::Client>()
+                }) {
+                Ok(client) => client.hook,
+                Err(err) => {
+                    return capnp::capability::DispatchCallResult::new(Promise::err(err), false);
+                }
+            };
+            let mut req = cap.new_call(0, 1, None);
+            req.get()
+                .set_as::<capnp::text::Owned>("redirected")
+                .unwrap();
+            capnp::capability::DispatchCallResult::new(
+                Promise::from_future(req.send().promise.map_ok(|_| ())),
+                false,
+            )
+        }
+
+        fn as_ptr(&self) -> usize {
+            self as *const Self as usize
+        }
+    }
+
+    #[test]
+    fn redirected_call_preserves_capability_params() {
+        for streaming in [false, true] {
+            let (mut tasks_client, state_client, mut tasks_server, _state_server, _tx, _rx) =
+                connect_pair(unused_bootstrap(), unused_bootstrap());
+            let promise = ConnectionState::import(&state_client, 7, true);
+
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let recorder: Box<dyn ClientHook> = Box::new(local::Client::new(RecorderServer {
+                recorded: calls.clone(),
+            }));
+
+            let mut request = promise.new_call(0, 0, None);
+            request
+                .get()
+                .init_as::<payload::Builder>()
+                .get_content()
+                .set_as_capability(recorder);
+
+            let resolution: Box<dyn ClientHook> =
+                Box::new(local::Client::new(InvokeParamCapServer));
+            let promise_client = state_client.imports.borrow().slots[&7]
+                .promise_client_to_resolve
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .unwrap();
+            promise_client.borrow_mut().resolve(Ok(resolution));
+
+            let mut done = if streaming {
+                request.hook.send_streaming()
+            } else {
+                Promise::from_future(request.send().promise.map_ok(|_| ()))
+            };
+            let flag = Arc::new(FlagWaker(AtomicBool::new(true)));
+            let waker = Waker::from(flag.clone());
+            let mut cx = Context::from_waker(&waker);
+            for _ in 0..32 {
+                pump(&mut [&mut tasks_client, &mut tasks_server]);
+                if let Poll::Ready(result) = Pin::new(&mut done).poll(&mut cx) {
+                    result.unwrap();
+                    break;
+                }
+            }
+            assert_eq!(*calls.borrow(), vec!["redirected"]);
+        }
     }
 }

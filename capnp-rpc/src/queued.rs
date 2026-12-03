@@ -56,7 +56,8 @@ impl PipelineInner {
 
         this.borrow_mut().redirect = Some(pipeline.add_ref());
 
-        for ((weak_client, ops), waiter) in this.borrow_mut().clients_to_resolve.drain() {
+        let clients_to_resolve = this.borrow_mut().clients_to_resolve.drain();
+        for ((weak_client, ops), waiter) in clients_to_resolve {
             if let Some(client) = weak_client.upgrade() {
                 let clienthook = pipeline.get_pipelined_cap_move(ops);
                 ClientInner::resolve(&client, Ok(clienthook));
@@ -209,13 +210,15 @@ impl ClientInner {
             Err(e) => broken::new_cap(e),
         };
         state.borrow_mut().redirect = Some(client.add_ref());
-        for (args, waiter) in state.borrow_mut().call_forwarding_queue.drain() {
+        let queued_calls = state.borrow_mut().call_forwarding_queue.drain();
+        for (args, waiter) in queued_calls {
             let (interface_id, method_id, params, results) = args;
             let result_promise = client.call(interface_id, method_id, params, results);
             let _ = waiter.send(result_promise);
         }
 
-        for ((), waiter) in state.borrow_mut().client_resolution_queue.drain() {
+        let resolution_waiters = state.borrow_mut().client_resolution_queue.drain();
+        for ((), waiter) in resolution_waiters {
             let _ = waiter.send(client.add_ref());
         }
         state.borrow_mut().promise_to_drive.take();
@@ -331,9 +334,16 @@ impl ClientHook for Client {
 
         let promise = self.inner.borrow_mut().client_resolution_queue.push(());
         match &self.inner.borrow().promise_to_drive {
-            Some(p) => Some(Promise::from_future(
-                futures::future::try_join(p.clone(), promise).map_ok(|v| v.1),
-            )),
+            Some(p) => {
+                let p1 = p.clone();
+                Some(Promise::from_future(async move {
+                    match futures::future::select(p1, promise).await {
+                        futures::future::Either::Left((Ok(()), promise)) => promise.await,
+                        futures::future::Either::Left((Err(e), _)) => Err(e),
+                        futures::future::Either::Right((result, _)) => result,
+                    }
+                }))
+            }
             None => Some(Promise::from_future(promise)),
         }
     }

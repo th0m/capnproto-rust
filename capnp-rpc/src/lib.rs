@@ -590,3 +590,33 @@ where
 fn canceled_to_error(_e: futures::channel::oneshot::Canceled) -> Error {
     Error::failed("oneshot was canceled".to_string())
 }
+
+pub(crate) struct TypelessPipelineHook(capnp::any_pointer::Pipeline);
+
+impl capnp::private::capability::PipelineHook for TypelessPipelineHook {
+    fn add_ref(&self) -> Box<dyn capnp::private::capability::PipelineHook> {
+        Box::new(Self(self.0.noop()))
+    }
+
+    fn get_pipelined_cap(
+        &self,
+        ops: &[capnp::private::capability::PipelineOp],
+    ) -> Box<dyn ClientHook> {
+        let mut current: Option<capnp::any_pointer::Pipeline> = None;
+        for op in ops {
+            match *op {
+                capnp::private::capability::PipelineOp::Noop => {}
+                capnp::private::capability::PipelineOp::GetPointerField(idx) => {
+                    current = Some(match current {
+                        Some(ref pipeline) => pipeline.get_pointer_field(idx),
+                        None => self.0.get_pointer_field(idx),
+                    });
+                }
+            }
+        }
+        match current {
+            Some(pipeline) => pipeline.as_cap(),
+            None => self.0.as_cap(),
+        }
+    }
+}

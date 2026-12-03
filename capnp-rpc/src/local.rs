@@ -155,15 +155,25 @@ impl ResultsHook for Results {
         Ok(())
     }
 
-    fn tail_call(self: Box<Self>, _request: Box<dyn RequestHook>) -> Promise<(), Error> {
-        unimplemented!()
+    fn tail_call(self: Box<Self>, request: Box<dyn RequestHook>) -> Promise<(), Error> {
+        let (promise, _pipeline) = self.direct_tail_call(request);
+        promise
     }
 
     fn direct_tail_call(
-        self: Box<Self>,
-        _request: Box<dyn RequestHook>,
+        mut self: Box<Self>,
+        request: Box<dyn RequestHook>,
     ) -> (Promise<(), Error>, Box<dyn PipelineHook>) {
-        unimplemented!()
+        let capability::RemotePromise { promise, pipeline } = request.send();
+        let pipeline_hook: Box<dyn PipelineHook> = Box::new(crate::TypelessPipelineHook(pipeline));
+        if let Some(sender) = self.pipeline_sender.take() {
+            sender.complete(pipeline_hook.add_ref());
+        }
+        let copy_promise = Promise::from_future(async move {
+            let response = promise.await?;
+            self.get()?.set_as(response.get()?)
+        });
+        (copy_promise, pipeline_hook)
     }
 
     fn allow_cancellation(&self) {
